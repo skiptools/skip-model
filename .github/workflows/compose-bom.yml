@@ -1,0 +1,126 @@
+name: Compose BOM downstream tests
+on:
+  pull_request:
+    paths:
+      - Sources/SkipModel/Skip/skip.yml
+  workflow_dispatch:
+    inputs:
+      skip-model-ref:
+        description: SkipModel ref or SHA (defaults to the selected workflow revision)
+        type: string
+      skip-ui-ref:
+        description: Optional SkipUI ref or SHA, e.g. refs/pull/42/head
+        type: string
+      skip-ref:
+        description: Optional Skip ref or SHA, including the transpiler
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compose-bom-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  candidates:
+    runs-on: ubuntu-24.04
+    outputs:
+      test: ${{ steps.bom.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+      model: ${{ steps.resolve.outputs.skip-model || github.event.pull_request.head.sha || github.sha }}
+      ui: ${{ steps.resolve.outputs.skip-ui }}
+      skip: ${{ steps.resolve.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the BOM declaration against the PR merge base
+        if: github.event_name == 'pull_request'
+        id: bom
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changes=$(git diff --name-only -G 'version\([[:space:]]*"androidx-compose-bom"' "$BASE"...HEAD -- Sources/SkipModel/Skip/skip.yml)
+          if [[ -n "$changes" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Pin moving refs once so Robolectric and both Showcase legs test the same candidates.
+      - name: Resolve manual overrides
+        if: github.event_name == 'workflow_dispatch'
+        id: resolve
+        env:
+          MODEL_REF: ${{ inputs.skip-model-ref }}
+          UI_REF: ${{ inputs.skip-ui-ref }}
+          SKIP_REF: ${{ inputs.skip-ref }}
+        run: |
+          resolve() {
+            local repo=$1 ref=$2 sha
+            [[ -n "$ref" ]] || return 0
+            case "$ref" in -*|+*|^*) echo "Invalid ref for $repo" >&2; return 1 ;; esac
+            git check-ref-format "refs/heads/$ref"
+            git init -q --bare "$repo"
+            git -C "$repo" fetch -q --depth=1 --filter=blob:none --no-tags -- "https://github.com/skiptools/$repo.git" "$ref"
+            sha=$(git -C "$repo" rev-parse --verify 'FETCH_HEAD^{commit}')
+            echo "$repo=$sha" >> "$GITHUB_OUTPUT"
+          }
+          resolve skip-model "$MODEL_REF"
+          resolve skip-ui "$UI_REF"
+          resolve skip "$SKIP_REF"
+
+  robolectric:
+    needs: candidates
+    if: needs.candidates.outputs.test == 'true'
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: skiptools/skip-ui
+          ref: ${{ needs.candidates.outputs.ui || 'main' }}
+          path: skip-ui
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.candidates.outputs.model }}
+          path: skip-model
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: needs.candidates.outputs.skip != ''
+        with:
+          repository: skiptools/skip
+          ref: ${{ needs.candidates.outputs.skip }}
+          path: skip
+          persist-credentials: false
+
+      - uses: skiptools/actions/setup-skip@v1
+
+      - name: Run SkipUI Robolectric tests
+        working-directory: skip-ui
+        run: |
+          # Override before resolution. SkipUI may already require an unpublished version.
+          use_local() {
+            local repo=$1
+            sed -i '' -E "s|\.package\(url: \"https://github.com/skiptools/$repo.git\", [^)]*\)|.package(path: \"../$repo\")|" Package.swift
+            grep -F ".package(path: \"../$repo\")" Package.swift
+          }
+          use_local skip-model
+          if [[ -d ../skip ]]; then
+            use_local skip
+            # Build the plugin tool from the candidate's bundled skipstone sources.
+            export SKIPLOCAL="$GITHUB_WORKSPACE/skip/skipstone"
+          fi
+          swift test --filter XCSkipTests
+
+  showcase:
+    needs: candidates
+    if: needs.candidates.outputs.test == 'true'
+    uses: skiptools/skipapp-showcase/.github/workflows/showcase-android-tests.yml@main
+    with:
+      skip-model-ref: ${{ needs.candidates.outputs.model }}
+      skip-ui-ref: ${{ needs.candidates.outputs.ui }}
+      skip-ref: ${{ needs.candidates.outputs.skip }}
